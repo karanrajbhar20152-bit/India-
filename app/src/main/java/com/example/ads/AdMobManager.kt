@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.NetworkCapabilities
+import android.view.View
 import android.view.ViewGroup
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -17,7 +18,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,6 +31,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.google.android.gms.ads.AdListener
 import com.google.android.gms.ads.AdRequest
@@ -43,6 +44,10 @@ import com.google.android.gms.ads.interstitial.InterstitialAd
 import com.google.android.gms.ads.interstitial.InterstitialAdLoadCallback
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -55,8 +60,13 @@ object AdMobManager {
     const val TEST_BANNER_AD_UNIT_ID = "ca-app-pub-3940256099942544/6300978111"
     const val TEST_INTERSTITIAL_AD_UNIT_ID = "ca-app-pub-3940256099942544/1033173712"
 
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     @Volatile
     private var initialized = false
+
+    private val _isSdkReady = MutableStateFlow(false)
+    val isSdkReady: StateFlow<Boolean> = _isSdkReady.asStateFlow()
 
     @Volatile
     private var interstitialAd: InterstitialAd? = null
@@ -65,10 +75,15 @@ object AdMobManager {
         if (initialized) return
         initialized = true
         val appContext = context.applicationContext
-        CoroutineScope(Dispatchers.IO).launch {
+        if (!isNetworkAvailable(appContext)) return
+
+        scope.launch {
             try {
                 MobileAds.initialize(appContext) {
-                    loadInterstitial(appContext)
+                    _isSdkReady.value = true
+                    scope.launch(Dispatchers.Main) {
+                        loadInterstitial(appContext)
+                    }
                 }
             } catch (_: Throwable) {
                 // Safe offline/test fallback — never crash app startup
@@ -89,25 +104,27 @@ object AdMobManager {
     }
 
     fun loadInterstitial(context: Context) {
-        if (!isNetworkAvailable(context)) return
+        if (!_isSdkReady.value || !isNetworkAvailable(context)) return
         val appContext = context.applicationContext
-        try {
-            InterstitialAd.load(
-                appContext,
-                TEST_INTERSTITIAL_AD_UNIT_ID,
-                AdRequest.Builder().build(),
-                object : InterstitialAdLoadCallback() {
-                    override fun onAdLoaded(ad: InterstitialAd) {
-                        interstitialAd = ad
-                    }
+        scope.launch(Dispatchers.Main) {
+            try {
+                InterstitialAd.load(
+                    appContext,
+                    TEST_INTERSTITIAL_AD_UNIT_ID,
+                    AdRequest.Builder().build(),
+                    object : InterstitialAdLoadCallback() {
+                        override fun onAdLoaded(ad: InterstitialAd) {
+                            interstitialAd = ad
+                        }
 
-                    override fun onAdFailedToLoad(error: LoadAdError) {
-                        interstitialAd = null
+                        override fun onAdFailedToLoad(error: LoadAdError) {
+                            interstitialAd = null
+                        }
                     }
-                }
-            )
-        } catch (_: Throwable) {
-            interstitialAd = null
+                )
+            } catch (_: Throwable) {
+                interstitialAd = null
+            }
         }
     }
 
@@ -144,7 +161,7 @@ object AdMobManager {
 /**
  * Anchored bottom AdMob banner container.
  * Placed safely below navigation content so it never overlaps inputs or buttons.
- * Gracefully displays a subtle non-intrusive offline indicator if no internet is available.
+ * Waits for MobileAds initialization before inflating AdView, and destroys it cleanly on release.
  */
 @Composable
 fun AdMobBannerFooter(
@@ -152,6 +169,7 @@ fun AdMobBannerFooter(
 ) {
     val context = LocalContext.current
     val online = remember(context) { AdMobManager.isNetworkAvailable(context) }
+    val sdkReady by AdMobManager.isSdkReady.collectAsStateWithLifecycle()
     var adLoaded by remember { mutableStateOf(false) }
 
     Box(
@@ -162,15 +180,7 @@ fun AdMobBannerFooter(
             .testTag("admob_banner_container"),
         contentAlignment = Alignment.Center
     ) {
-        if (online) {
-            var createdAdView by remember { mutableStateOf<AdView?>(null) }
-
-            DisposableEffect(Unit) {
-                onDispose {
-                    createdAdView?.destroy()
-                }
-            }
-
+        if (online && sdkReady) {
             AndroidView(
                 factory = { ctx ->
                     try {
@@ -191,17 +201,23 @@ fun AdMobBannerFooter(
                                 }
                             }
                             loadAd(AdRequest.Builder().build())
-                            createdAdView = this
                         }
                     } catch (_: Throwable) {
-                        android.view.View(ctx)
+                        View(ctx)
+                    }
+                },
+                onRelease = { view ->
+                    try {
+                        (view as? AdView)?.destroy()
+                    } catch (_: Throwable) {
+                        // Ignore teardown errors
                     }
                 },
                 modifier = Modifier.fillMaxWidth()
             )
         }
 
-        if (!online || !adLoaded) {
+        if (!online || !sdkReady || !adLoaded) {
             OfflineAdSlotBadge()
         }
     }
