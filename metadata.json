@@ -1,0 +1,6 @@
+{
+  "name": "Money Counter India",
+  "description": "Offline Indian Rupee coin and banknote counter with Tricolor theme, Ashoka Chakra emblem, local counting history, WhatsApp sharing, PDF reports, and AdMob monetization.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
